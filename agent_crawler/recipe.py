@@ -12,6 +12,7 @@ DOM 配方：列表由服务端直出 HTML 时，记下卡片选择器、字段�
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -35,6 +36,16 @@ def domain_of(url: str) -> str:
     if "://" not in raw:
         raw = f"http://{raw}"
     return (urlparse(raw).netloc or "").split(":")[0].lower()
+
+
+def schema_hash(fields: list[Field]) -> str:
+    """按字段名与类型生成稳定的 Schema 指纹。
+
+    同一域名可以对应多套采集目标（例如「书名+价格」和「书名+作者」），
+    用指纹区分后配方不会互相覆盖。
+    """
+    raw = "|".join(f"{f.name}:{f.type}" for f in sorted(fields, key=lambda f: f.name))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _same_site(left: str, right: str) -> bool:
@@ -288,6 +299,7 @@ def execute_recipe(
     filters: list[Filter] | None = None,
     target: int | None = None,
     max_pages: int | None = None,
+    stats: dict | None = None,
 ) -> tuple[list[dict], int, int]:
     """按配方分页拉取数据，返回（条目, 被筛选丢弃数, 实际页数）。
 
@@ -301,6 +313,7 @@ def execute_recipe(
     seen: set[str] = set()
     dropped = 0
     pages = 0
+    raw_total = 0
     page = recipe.page_start
 
     for _ in range(pages_limit):
@@ -331,6 +344,7 @@ def execute_recipe(
                 }
             )
         candidates = validate_items(raw_rows, fields)
+        raw_total += len(candidates)
         kept, drop = apply_filters(candidates, filters or [])
         dropped += drop
 
@@ -344,12 +358,21 @@ def execute_recipe(
             new_count += 1
         pages += 1
 
-        if new_count == 0:
+        # 只有「本页没有原始数据」或「本页全是重复数据」才停止；
+        # 整页被筛选条件丢弃时继续翻页，后面几页仍可能有符合条件的数据。
+        if not candidates:
+            break
+        if new_count == 0 and drop == 0:
             break
         page += recipe.page_step
 
     if target:
         collected = collected[:target]
+    if stats is not None:
+        stats["pages"] = pages
+        stats["raw_total"] = raw_total
+        stats["kept_total"] = len(collected)
+        stats["dropped"] = dropped
     return collected, dropped, pages
 
 
@@ -738,6 +761,8 @@ def execute_dom_recipe(
     filters: list[Filter] | None = None,
     target: int | None = None,
     max_pages: int | None = None,
+    detail_limit: int | None = None,
+    stats: dict | None = None,
 ) -> tuple[list[dict], int, int]:
     """按 DOM 配方翻页取数，返回（条目, 被筛选丢弃数, 实际页数）。
 
@@ -746,6 +771,9 @@ def execute_dom_recipe(
     if not recipe.field_selectors:
         raise RecipeError("DOM 配方没有字段选择器")
     pages_limit = max(1, min(max_pages or recipe.max_pages, 50))
+    detail_budget = max(
+        0, int(detail_limit if detail_limit is not None else recipe.detail_limit)
+    )
 
     tools.navigate(recipe.list_url)
     collected: list[dict] = []
@@ -753,6 +781,7 @@ def execute_dom_recipe(
     dropped = 0
     pages = 0
     details = 0
+    raw_total = 0
 
     for _ in range(pages_limit):
         if target and len(collected) >= target:
@@ -765,10 +794,10 @@ def execute_dom_recipe(
                 raise RecipeError(f"页面上找不到卡片：{recipe.item_selector}")
             break
 
-        # 详情页补齐：只对确实缺字段、且有链接的卡片按上限补采
-        if recipe.detail_selectors and details < recipe.detail_limit:
+        # 详情页补齐：只对确实缺字段、且有链接的卡片按预算补采
+        if recipe.detail_selectors and details < detail_budget:
             for row in rows:
-                if details >= recipe.detail_limit:
+                if details >= detail_budget:
                     break
                 url = str(row.get("_url") or "")
                 pending = {
@@ -785,6 +814,7 @@ def execute_dom_recipe(
                         row[name] = value
 
         candidates = validate_items(rows, fields)
+        raw_total += len(candidates)
         for item, row in zip(candidates, rows):
             if row.get("_url"):
                 item["_url"] = row["_url"]
@@ -803,7 +833,11 @@ def execute_dom_recipe(
             collected.append(item)
             new_count += 1
         pages += 1
-        if new_count == 0:
+
+        # 整页被筛选条件丢弃时继续翻页，不能因为筛选后为 0 就提前结束
+        if not candidates:
+            break
+        if new_count == 0 and drop == 0:
             break
         if target and len(collected) >= target:
             break
@@ -817,4 +851,10 @@ def execute_dom_recipe(
 
     if target:
         collected = collected[:target]
+    if stats is not None:
+        stats["pages"] = pages
+        stats["raw_total"] = raw_total
+        stats["kept_total"] = len(collected)
+        stats["dropped"] = dropped
+        stats["details"] = details
     return collected, dropped, pages

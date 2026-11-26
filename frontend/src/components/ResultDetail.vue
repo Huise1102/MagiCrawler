@@ -68,6 +68,12 @@ function formatMs(value) {
   return n >= 1000 ? `${(n / 1000).toFixed(2)} 秒` : `${Math.round(n)} 毫秒`
 }
 
+function formatChars(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k 字符` : `${Math.round(n)} 字符`
+}
+
 /** 与上一次采集的对比结果（同一网址/站点最近的完成记录）。 */
 const diff = ref(null)
 const diffLoading = ref(false)
@@ -180,6 +186,12 @@ watch(() => props.task.id, loadDiff)
       <span v-if="timings.recipe_ms" class="chip">配方直采 {{ formatMs(timings.recipe_ms) }}</span>
       <span v-if="timings.action_ms" class="chip">页面动作 {{ formatMs(timings.action_ms) }}</span>
       <span v-if="timings.llm_calls" class="chip">LLM 调用 {{ timings.llm_calls }} 次</span>
+      <span v-if="timings.llm_prompt_chars" class="chip">LLM 上下文 {{ formatChars(timings.llm_prompt_chars) }}</span>
+      <span v-if="timings.pages_opened" class="chip">{{ timings.pages_opened }} 页</span>
+      <span v-if="timings.finish_rejections" class="chip">finish 拒绝 {{ timings.finish_rejections }} 次</span>
+      <span v-if="timings.extract_candidates != null" class="chip">
+        候选 {{ timings.extract_candidates }} / 保留 {{ timings.extract_kept || 0 }} / 丢弃 {{ timings.extract_dropped || 0 }}
+      </span>
       <span v-if="timings.steps" class="chip">{{ timings.steps }} 步</span>
     </div>
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 
@@ -21,6 +22,7 @@ from agent_crawler.recipe import (
     page_url,
     parse_dom_recipe,
     parse_recipe,
+    schema_hash,
 )
 from agent_crawler.schema import parse_schema
 from agent_crawler.storage import Storage
@@ -243,6 +245,26 @@ class TestExecuteRecipe:
         assert dropped == 5
         assert pages == 1
 
+    def test_keeps_paginating_when_whole_page_filtered_out(self):
+        # 第一页价格全部低于阈值（整页丢弃），第二页才出现符合条件的条目
+        tools = FakeTools([_payload(1, 6, 10), _payload(7, 6, 100)])
+        fields = parse_schema('{"title":"string","price":"number"}')
+        filters = [Filter(field="price", op="gte", value=95.0, unit="元")]
+        items, dropped, pages = execute_recipe(
+            tools, self._recipe(3), fields, filters=filters
+        )
+        assert pages == 2
+        assert len(items) == 6
+        assert dropped == 6
+
+    def test_stats_record_raw_kept_and_dropped(self):
+        tools = FakeTools([_payload(1, 6, 90)])
+        fields = parse_schema('{"title":"string","price":"number"}')
+        filters = [Filter(field="price", op="gte", value=95.0, unit="元")]
+        stats: dict = {}
+        execute_recipe(tools, self._recipe(1), fields, filters=filters, stats=stats)
+        assert stats == {"pages": 1, "raw_total": 6, "kept_total": 1, "dropped": 5}
+
     def test_stops_when_no_new_items(self):
         same = _payload(1, 6)
         tools = FakeTools([same, same])
@@ -290,6 +312,88 @@ class TestRecipeStorage:
             assert store.get_recipe_by_domain("example.com") is None
         finally:
             store.close()
+
+    def test_same_domain_different_schema_kept_separate(self, tmp_path):
+        store = Storage(str(tmp_path / "crawler.db"))
+        try:
+            first = store.save_recipe(
+                "example.com",
+                {"url": "https://example.com/api/list", "items_path": "data.list"},
+                schema_hash="hash-a",
+            )
+            second = store.save_recipe(
+                "example.com",
+                {"url": "https://example.com/api/books", "items_path": "data.books"},
+                schema_hash="hash-b",
+            )
+            assert first != second
+            assert store.get_recipe_by_domain("example.com", "hash-a")["recipe"]["items_path"] == "data.list"
+            assert store.get_recipe_by_domain("example.com", "hash-b")["recipe"]["items_path"] == "data.books"
+            assert len(store.list_recipes()) == 2
+
+            # 同一 (domain, schema_hash) 仍然更新而不是新增
+            assert (
+                store.save_recipe(
+                    "example.com",
+                    {"url": "https://example.com/api/list", "items_path": "data.v2"},
+                    schema_hash="hash-a",
+                )
+                == first
+            )
+            assert len(store.list_recipes()) == 2
+        finally:
+            store.close()
+
+    def test_migrates_legacy_domain_only_recipes(self, tmp_path):
+        path = str(tmp_path / "legacy.db")
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE recipes (
+                id           TEXT PRIMARY KEY,
+                domain       TEXT NOT NULL,
+                name         TEXT NOT NULL DEFAULT '',
+                recipe_json  TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                last_used_at TEXT NOT NULL DEFAULT '',
+                use_count    INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX idx_recipes_domain ON recipes(domain);
+            INSERT INTO recipes (id, domain, name, recipe_json, created_at, updated_at)
+            VALUES ('old', 'example.com', '旧配方',
+                    '{"items_path": "data.list"}', '2026-01-01T00:00:00', '2026-01-01T00:00:00');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        store = Storage(path)
+        try:
+            legacy = store.get_recipe_by_domain("example.com")
+            assert legacy is not None
+            assert legacy["schema_hash"] == ""
+            assert legacy["recipe"]["items_path"] == "data.list"
+
+            # 升级后仍可按 Schema 新增，不覆盖旧配方
+            store.save_recipe(
+                "example.com",
+                {"items_path": "data.books"},
+                schema_hash="hash-b",
+            )
+            assert len(store.list_recipes()) == 2
+            assert store.get_recipe_by_domain("example.com", "hash-b")["recipe"]["items_path"] == "data.books"
+        finally:
+            store.close()
+
+
+def test_schema_hash_is_stable_and_type_sensitive():
+    left = parse_schema('{"title":"string","price":"number"}')
+    reordered = parse_schema('{"price":"number","title":"string"}')
+    changed_type = parse_schema('{"title":"string","price":"integer"}')
+    assert schema_hash(left) == schema_hash(reordered)
+    assert schema_hash(left) != schema_hash(changed_type)
+    assert len(schema_hash(left)) == 16
 
 
 # ---------------- DOM 配方 ----------------
@@ -447,6 +551,42 @@ class TestDomRecipe:
         assert len(items) == 2
         assert dropped == 2
         assert pages == 1
+
+    def test_keeps_paginating_when_whole_page_filtered_out(self):
+        # 第一页价格全部不满足条件，第二页有符合条件的数据
+        first = _dom_rows(1, 4)
+        second = [
+            {
+                "title": f"书{5 + i}",
+                "price": str(54 + i),
+                "_url": f"https://example.com/item/{5 + i}",
+            }
+            for i in range(4)
+        ]
+        tools = FakeDomTools([first, second])
+        fields = parse_schema('{"title":"string","price":"number"}')
+        filters = [Filter(field="price", op="gte", value=54.0, unit="元")]
+        items, dropped, pages = execute_dom_recipe(
+            tools, self._recipe(), fields, filters=filters
+        )
+        assert pages == 2
+        assert len(items) == 4
+        assert dropped == 4
+
+    def test_detail_budget_override(self):
+        tools = FakeDomTools(
+            [_dom_rows(1, 4)],
+            details={f"https://example.com/item/{i}": {"author": "张三"} for i in range(1, 5)},
+        )
+        fields = parse_schema('{"title":"string","price":"number","author":"string"}')
+        recipe = self._recipe(
+            detail_selectors={"author": ".author"},
+            detail_limit=1,
+            max_pages=1,
+        )
+        items, _, _ = execute_dom_recipe(tools, recipe, fields, detail_limit=4)
+        assert len(tools.detail_calls) == 4
+        assert all(item["author"] == "张三" for item in items)
 
     def test_stops_when_next_page_missing(self):
         tools = FakeDomTools([_dom_rows(1, 4), _dom_rows(5, 4)], next_ok=False)

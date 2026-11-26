@@ -47,6 +47,7 @@ from agent_crawler import (
 )
 from agent_crawler.exporter import export_result
 from agent_crawler.intent import detect_filters, filters_to_payload
+from agent_crawler.recipe import schema_hash
 from agent_crawler.storage import Storage, normalize_fields
 
 logger = logging.getLogger("uvicorn.error")
@@ -880,9 +881,15 @@ async def _run_task(task_id: str) -> None:
         if len(chain) < _CHAIN_MAX_STEPS:
             chain.append(entry)
 
-    # 同一域名曾跑通过时，优先按已保存的配方直采接口
+    # 同一域名 + 同一套字段曾跑通过时，优先按已保存的配方直采
     domain = _normalize_domain(task.start_url)
-    recipe_row = storage.get_recipe_by_domain(domain) if domain else None
+    try:
+        schema_key = schema_hash(parse_schema(task.schema_json))
+    except Exception:  # noqa: BLE001 - Schema 异常交给 Agent 报错，配方查找降级为旧行为
+        schema_key = ""
+    recipe_row = (
+        storage.get_recipe_by_domain(domain, schema_key) if domain else None
+    )
     recipe_payload = recipe_row["recipe"] if recipe_row else None
 
     result = None
@@ -897,7 +904,7 @@ async def _run_task(task_id: str) -> None:
             task.max_items or None,
             task.max_pages or None,
             recipe_payload,
-            learn_dom=not bool(recipe_row),
+            learn_dom=True,
         )
 
         if recipe_row and result.mode == "recipe":
@@ -938,6 +945,22 @@ async def _run_task(task_id: str) -> None:
             f"（{result.note}）" if result.note else "",
         )
 
+        stats = result.timings or {}
+        logger.info(
+            "任务 %s 指标：LLM %s 次（提示 %s / 响应 %s 字符），页面 %s（自动翻页 %s），"
+            "finish 拒绝 %s，候选 %s / 保留 %s / 丢弃 %s",
+            task_id[:8],
+            stats.get("llm_calls", 0),
+            stats.get("llm_prompt_chars", 0),
+            stats.get("llm_response_chars", 0),
+            stats.get("pages_opened", 0),
+            stats.get("auto_pages", 0),
+            stats.get("finish_rejections", 0),
+            stats.get("extract_candidates", 0),
+            stats.get("extract_kept", 0),
+            stats.get("extract_dropped", 0),
+        )
+
         _trajectories[task_id] = result.trajectory or []
         while len(_trajectories) > _TRAJECTORY_KEEP:
             _trajectories.pop(next(iter(_trajectories)))
@@ -954,8 +977,18 @@ async def _run_task(task_id: str) -> None:
     learned = result.learned_recipe if result is not None else None
     if learned:
         try:
-            storage.save_recipe(domain, learned, name=str(learned.get("name") or ""))
-            logger.info("任务 %s 已生成采集配方：%s", task_id[:8], domain)
+            storage.save_recipe(
+                domain,
+                learned,
+                name=str(learned.get("name") or ""),
+                schema_hash=schema_key,
+            )
+            logger.info(
+                "任务 %s 已生成采集配方：%s（schema=%s）",
+                task_id[:8],
+                domain,
+                schema_key or "-",
+            )
         except Exception:  # noqa: BLE001 - 学习失败不影响任务结果
             logger.warning("保存采集配方失败（不影响本次结果）", exc_info=True)
 
@@ -1717,7 +1750,7 @@ def delete_site(site_id: str):
 
 @app.get("/api/recipes")
 def list_recipes():
-    """已学习的配方列表（同一域名一份，接口配方或 DOM 配方）。"""
+    """已学习的配方列表（同一域名可有多套字段配方）。"""
     items = []
     for row in storage.list_recipes():
         recipe = row.get("recipe") or {}
@@ -1725,6 +1758,7 @@ def list_recipes():
             {
                 "id": row["id"],
                 "domain": row["domain"],
+                "schema_hash": row.get("schema_hash", ""),
                 "name": row["name"],
                 "kind": recipe.get("kind") or "api",
                 "url": recipe.get("url") or recipe.get("list_url", ""),

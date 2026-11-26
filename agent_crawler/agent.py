@@ -36,6 +36,22 @@ def _elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 1)
 
 
+class _RecordingLLM:
+    """包装 LLM，在配方生成阶段记录调用次数与上下文体积。"""
+
+    def __init__(self, llm, on_call):
+        self._llm = llm
+        self._on_call = on_call
+
+    def chat(self, messages, **kwargs):
+        raw = self._llm.chat(messages, **kwargs)
+        self._on_call(raw, messages)
+        return raw
+
+    def extract_json(self, text):
+        return self._llm.extract_json(text)
+
+
 def _split_snapshot(snapshot: str, max_chars: int) -> list[str]:
     """把长快照按行切成不超过 max_chars 的块，避免整页只提取前半部分。"""
     text = (snapshot or "").strip()
@@ -166,6 +182,8 @@ class Agent:
         self._filters: list[Filter] = []
         self._filter_display: dict[str, str] = {}
         self._dropped = 0
+        # 本次任务的运行指标（LLM 调用、字符数、候选/保留/丢弃、翻页等）
+        self._stats: dict[str, Any] = {}
         # 每一步完成后回调（供后端实时推送采集链路）
         self._on_step = on_step
 
@@ -200,12 +218,17 @@ class Agent:
         self._llm_calls = 0
         self._llm_errors = 0
         self._dropped = 0
+        self._stats = {}
         self._deadline = time.monotonic() + max(1, self.config.max_run_seconds)
         start = time.perf_counter()
 
         # 先做一次意图识别：把「50 元以内」这类描述变成可判定的约束
         t_intent = time.perf_counter()
-        self._filters = detect_filters(self.llm, task_desc, [f.name for f in fields])
+        self._filters = detect_filters(
+            _RecordingLLM(self.llm, self._record_llm),
+            task_desc,
+            [f.name for f in fields],
+        )
         self._filter_display = {f.name: (f.description or f.name) for f in fields}
         timings["intent_ms"] = _elapsed_ms(t_intent)
 
@@ -255,6 +278,7 @@ class Agent:
         finally:
             tools.close()
 
+        timings.update(self._stats)
         timings["llm_calls"] = self._llm_calls
         timings["steps"] = len(trajectory)
         timings["total_ms"] = _elapsed_ms(start)
@@ -279,10 +303,12 @@ class Agent:
 
         collected: list[dict] = self._merge([], list(seed or []))
         target = self._target or self._target_count(task_desc)
+        page_base = int(self._stats.get("pages_opened", 0))
         pages_opened = 1 if start_url else 0
+        self._stats["pages_opened"] = page_base + pages_opened
         no_progress = 0
         last_snapshot = ""
-        finish_rejects = 0
+        page_extracted = False
         finish_hint = ""
 
         if self._remaining() <= 1:
@@ -348,21 +374,72 @@ class Agent:
                 collected = self._merge(collected, items)
                 if target:
                     collected = collected[:target]
-                # 未达目标且仍有翻页空间：拒绝收尾，让模型继续翻页而不是提前结束
+
+                # 未达目标且仍有翻页空间：不接受 finish。
+                # 当前页还没提取过时先提取，避免直接翻页跳过本页数据；
+                # 当前页已提取且无新增时再自动翻页，确实没有新数据才允许收尾。
                 if (
                     target
                     and len(collected) < target
-                    and finish_rejects < 2
                     and self._has_more_pages(pages_opened)
-                    and self._remaining() > 90
+                    and self._remaining() > 60
                 ):
-                    finish_rejects += 1
-                    finish_hint = (
-                        f"上一次 finish 被拒绝：目标 {target} 条，当前只有 {len(collected)} 条。"
-                        "请翻页或进入下一条详情继续采集，未达目标前不要再次 finish。"
-                    )
-                    self._log_step(trajectory, step, "finish_rejected", args, dec_ms, 0.0, len(collected))
-                    continue
+                    self._stat("finish_rejections")
+                    if not page_extracted:
+                        before = len(collected)
+                        candidates = self._extract(tools, fields, target - len(collected))
+                        collected = self._merge(collected, candidates)
+                        if target:
+                            collected = collected[:target]
+                        exec_ms = _elapsed_ms(t_exec)
+                        timings["extract_ms"] = round(
+                            timings.get("extract_ms", 0) + exec_ms, 1
+                        )
+                        page_extracted = True
+                        if target and len(collected) >= target:
+                            note = self._build_note(collected, task_desc)
+                            self._log_step(
+                                trajectory, step, "extract", {"auto": True}, dec_ms, exec_ms, len(collected)
+                            )
+                            return RunResult(items=collected, note=note, trajectory=trajectory)
+                        if len(collected) > before:
+                            no_progress = 0
+                            self._log_step(
+                                trajectory, step, "extract", {"auto": True}, dec_ms, exec_ms, len(collected)
+                            )
+                            finish_hint = (
+                                f"finish 已忽略：目标 {target} 条，当前 {len(collected)} 条；"
+                                "已自动提取当前页，请继续补充或翻页。"
+                            )
+                            continue
+
+                    t_pg = time.perf_counter()
+                    nxt = self._auto_next_page(tools)
+                    pg_ms = _elapsed_ms(t_pg)
+                    if nxt:
+                        pages_opened += 1
+                        self._stats["pages_opened"] = page_base + pages_opened
+                        self._stat("auto_pages")
+                        page_extracted = False
+                        timings["action_ms"] = round(
+                            timings.get("action_ms", 0) + pg_ms, 1
+                        )
+                        self._log_step(
+                            trajectory, step, "next_page", {"auto": True}, 0.0, pg_ms, len(collected)
+                        )
+                        snapshot = last_snapshot = nxt
+                        no_progress = 0
+                        finish_hint = (
+                            f"finish 已忽略：目标 {target} 条，当前只有 {len(collected)} 条；"
+                            f"已自动翻到第 {pages_opened} 页，请继续提取。"
+                        )
+                        continue
+
+                    # 当前页已提取、且翻不动：允许收尾
+                    note = self._build_note(collected, task_desc)
+                    self._log_step(trajectory, step, tool, args, dec_ms, 0.0, len(collected))
+                    return RunResult(items=collected, note=note, trajectory=trajectory)
+
                 note = data.get("_note", "") if isinstance(data, dict) else ""
                 if self._filters or not note:
                     note = self._build_note(collected, task_desc)
@@ -373,6 +450,7 @@ class Agent:
             if tool == "extract":
                 remain = (target - len(collected)) if target else None
                 candidates = self._extract(tools, fields, remain)
+                page_extracted = True
                 before = len(collected)
                 collected = self._merge(collected, candidates)
                 if target:
@@ -402,6 +480,9 @@ class Agent:
                             pg_ms = _elapsed_ms(t_pg)
                             if nxt:
                                 pages_opened += 1
+                                self._stats["pages_opened"] = page_base + pages_opened
+                                self._stat("auto_pages")
+                                page_extracted = False
                                 timings["action_ms"] = round(
                                     timings.get("action_ms", 0) + pg_ms, 1
                                 )
@@ -425,6 +506,8 @@ class Agent:
                     )
                     return RunResult(items=collected, note=note, trajectory=trajectory)
                 pages_opened += 1
+                self._stats["pages_opened"] = page_base + pages_opened
+                page_extracted = False
             snapshot = self._execute(tools, tool, args)
             exec_ms = _elapsed_ms(t_exec)
             timings["action_ms"] = round(timings.get("action_ms", 0) + exec_ms, 1)
@@ -443,6 +526,9 @@ class Agent:
                     pg_ms = _elapsed_ms(t_pg)
                     if nxt:
                         pages_opened += 1
+                        self._stats["pages_opened"] = page_base + pages_opened
+                        self._stat("auto_pages")
+                        page_extracted = False
                         timings["action_ms"] = round(timings.get("action_ms", 0) + pg_ms, 1)
                         self._log_step(
                             trajectory, step, "next_page", {"auto": True}, 0.0, pg_ms, len(collected)
@@ -500,6 +586,7 @@ class Agent:
         )
 
         t0 = time.perf_counter()
+        recipe_stats: dict = {}
         try:
             items, dropped, pages = execute_recipe(
                 tools,
@@ -508,10 +595,14 @@ class Agent:
                 filters=self._filters,
                 target=target,
                 max_pages=self._max_pages,
+                stats=recipe_stats,
             )
         except Exception:  # noqa: BLE001 - 接口失效时回退到页面采集
             return None
         recipe_ms = _elapsed_ms(t0)
+        self._stats["pages_opened"] = max(self._stats.get("pages_opened", 0), pages)
+        for key, value in recipe_stats.items():
+            self._stats[f"recipe_{key}"] = value
         timings["recipe_ms"] = recipe_ms
         if not items:
             return None
@@ -561,6 +652,8 @@ class Agent:
             return None
 
         t0 = time.perf_counter()
+        recipe_stats: dict = {}
+        detail_budget = self._detail_budget(rec.detail_limit, target)
         try:
             items, dropped, pages = execute_dom_recipe(
                 tools,
@@ -569,10 +662,15 @@ class Agent:
                 filters=self._filters,
                 target=target,
                 max_pages=self._max_pages,
+                detail_limit=detail_budget,
+                stats=recipe_stats,
             )
         except Exception:  # noqa: BLE001 - 页面结构变化时回退页面采集
             return None
         dom_ms = _elapsed_ms(t0)
+        self._stats["pages_opened"] = max(self._stats.get("pages_opened", 0), pages)
+        for key, value in recipe_stats.items():
+            self._stats[f"recipe_{key}"] = value
         timings["recipe_ms"] = dom_ms
         if not items:
             return None
@@ -615,13 +713,13 @@ class Agent:
         domain = domain_of(start_url)
         if not domain:
             return None
+        recorder = _RecordingLLM(self.llm, self._record_llm)
         for candidate in (candidates or [])[:3]:
             if self._remaining() <= 30:
                 return None
-            self._llm_calls += 1
             try:
                 recipe = build_recipe(
-                    self.llm, domain, candidate, fields, timeout=min(self._remaining(), 120)
+                    recorder, domain, candidate, fields, timeout=min(self._remaining(), 120)
                 )
             except Exception:  # noqa: BLE001 - 换下一个候选
                 recipe = None
@@ -634,10 +732,9 @@ class Agent:
             tools.navigate(start_url)
         except Exception:  # noqa: BLE001 - 回不到列表页就不生成 DOM 配方
             return None
-        self._llm_calls += 1
         try:
             dom = build_dom_recipe(
-                self.llm, tools, domain, start_url, fields, timeout=min(self._remaining(), 150)
+                recorder, tools, domain, start_url, fields, timeout=min(self._remaining(), 150)
             )
         except Exception:  # noqa: BLE001
             return None
@@ -679,6 +776,26 @@ class Agent:
         except Exception:  # noqa: BLE001 - 回调仅用于展示，不能中断采集
             pass
 
+    def _stat(self, key: str, value: int = 1) -> None:
+        """累加一项运行指标。"""
+        self._stats[key] = int(self._stats.get(key, 0)) + int(value)
+
+    def _record_llm(self, response: str, messages: list[dict] | None = None) -> None:
+        """记录一次成功的 LLM 调用及其上下文体积。"""
+        self._llm_calls += 1
+        self._stat("llm_calls")
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in (messages or []))
+        self._stat("llm_prompt_chars", prompt_chars)
+        self._stat("llm_response_chars", len(response or ""))
+
+    def _detail_budget(self, default: int, target: int | None) -> int:
+        """详情补采预算：按目标条数与剩余时间放大，不再固定 10 条。"""
+        budget = min(60, max(int(default or 0), int(target or 0)))
+        time_cap = int(max(0.0, self._remaining() - 20) / 1.5)
+        if time_cap > 0:
+            budget = min(budget, max(int(default or 0), time_cap))
+        return max(1, budget)
+
     def _decide(self, system_prompt: str, user_msg: str) -> dict | None:
         if self._remaining() <= 1:
             return None
@@ -691,7 +808,7 @@ class Agent:
         except Exception:  # noqa: BLE001
             self._llm_errors += 1
             return None
-        self._llm_calls += 1
+        self._record_llm(raw, messages)
         data = self.llm.extract_json(raw)
         if isinstance(data, dict):
             return data
@@ -829,13 +946,16 @@ class Agent:
         except Exception:  # noqa: BLE001
             self._llm_errors += 1
             return []
-        self._llm_calls += 1
+        self._record_llm(raw, messages)
         data = self.llm.extract_json(raw)
         if not (isinstance(data, dict) and isinstance(data.get("items"), list)):
             return []
         raw_items = [x for x in data["items"] if isinstance(x, dict)]
+        self._stat("extract_candidates", len(raw_items))
         candidates = validate_items(raw_items, fields)
         kept, dropped = apply_filters(candidates, self._filters)
+        self._stat("extract_kept", len(kept))
+        self._stat("extract_dropped", dropped)
         self._dropped += dropped
         return kept
 
@@ -876,6 +996,7 @@ class Agent:
                     tools.navigate(link)
                 except Exception:  # noqa: BLE001 - 单条详情失败不影响整体
                     continue
+                self._stat("detail_pages")
                 text = tools.snapshot(6000)
             else:
                 # 卡片没有 href（SPA / 推广页）：点击卡片进入详情，读取后再回列表
@@ -922,18 +1043,20 @@ class Agent:
             f"页面内容：\n{text[:4000]}"
         )
         try:
+            messages = [
+                {"role": "system", "content": "你是网页数据提取助手，只输出 JSON。"},
+                {"role": "user", "content": prompt},
+            ]
             raw = self.llm.chat(
-                [
-                    {"role": "system", "content": "你是网页数据提取助手，只输出 JSON。"},
-                    {"role": "user", "content": prompt},
-                ],
+                messages,
                 temperature=0,
                 timeout=min(self._remaining(), 120),
             )
         except Exception:  # noqa: BLE001
             self._llm_errors += 1
             return {}
-        self._llm_calls += 1
+        self._record_llm(raw, messages)
+        self._stat("detail_llm_calls")
         data = self.llm.extract_json(raw)
         if not isinstance(data, dict):
             return {}
@@ -954,7 +1077,7 @@ class Agent:
             target
             and len(collected) < target
             and self._has_more_pages(pages_opened)
-            and self._remaining() > 120
+            and self._remaining() > 60
         )
 
     def _auto_next_page(self, tools: BrowserTools) -> str:

@@ -94,6 +94,7 @@ _RECIPES_SQL = """
 CREATE TABLE IF NOT EXISTS recipes (
     id           TEXT PRIMARY KEY,
     domain       TEXT NOT NULL,
+    schema_hash  TEXT NOT NULL DEFAULT '',
     name         TEXT NOT NULL DEFAULT '',
     recipe_json  TEXT NOT NULL,
     created_at   TEXT NOT NULL,
@@ -101,7 +102,6 @@ CREATE TABLE IF NOT EXISTS recipes (
     last_used_at TEXT NOT NULL DEFAULT '',
     use_count    INTEGER NOT NULL DEFAULT 0
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_recipes_domain ON recipes(domain);
 """
 
 # 旧库升级：字段名 -> 列定义
@@ -119,6 +119,9 @@ _SCHEDULES_COLUMNS = {
 }
 _DOC_COLUMNS = {
     "library_id": "TEXT NOT NULL DEFAULT ''",
+}
+_RECIPES_COLUMNS = {
+    "schema_hash": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -157,6 +160,14 @@ class Storage:
         self._ensure_columns("tasks", _TASKS_COLUMNS)
         self._ensure_columns("schedules", _SCHEDULES_COLUMNS)
         self._ensure_columns("documents", _DOC_COLUMNS)
+        self._ensure_columns("recipes", _RECIPES_COLUMNS)
+        # 配方键从「仅域名」升级为「域名 + Schema 指纹」：
+        # 同一站点可以保存多套字段配方，互不覆盖。
+        self._conn.execute("DROP INDEX IF EXISTS idx_recipes_domain")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_recipes_domain_schema "
+            "ON recipes(domain, schema_hash)"
+        )
         self._conn.commit()
 
     def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
@@ -413,6 +424,7 @@ class Storage:
         return {
             "id": row["id"],
             "domain": row["domain"],
+            "schema_hash": row.get("schema_hash") or "",
             "name": row.get("name") or "",
             "recipe": recipe if isinstance(recipe, dict) else {},
             "created_at": row.get("created_at") or "",
@@ -421,16 +433,23 @@ class Storage:
             "use_count": int(row.get("use_count") or 0),
         }
 
-    def save_recipe(self, domain: str, recipe: dict, name: str = "") -> str:
-        """按域名保存配方（同一域名只保留一份），返回配方 id。"""
+    def save_recipe(
+        self, domain: str, recipe: dict, name: str = "", schema_hash: str = ""
+    ) -> str:
+        """按「域名 + Schema 指纹」保存配方，返回配方 id。
+
+        同一域名可以保存多套字段配方；schema_hash 为空时保留旧的按域名覆盖行为。
+        """
         from .models import _new_id, _now
 
         domain = (domain or "").strip().lower()
         if not domain:
             raise ValueError("配方缺少域名")
+        schema_hash = (schema_hash or "").strip()
         now = _now()
         row = self._conn.execute(
-            "SELECT id FROM recipes WHERE domain = ?", (domain,)
+            "SELECT id FROM recipes WHERE domain = ? AND schema_hash = ?",
+            (domain, schema_hash),
         ).fetchone()
         payload = json.dumps(recipe, ensure_ascii=False)
         if row:
@@ -443,22 +462,46 @@ class Storage:
             recipe_id = _new_id()
             self._conn.execute(
                 """
-                INSERT INTO recipes (id, domain, name, recipe_json, created_at,
-                                     updated_at, last_used_at, use_count)
-                VALUES (?, ?, ?, ?, ?, ?, '', 0)
+                INSERT INTO recipes (id, domain, schema_hash, name, recipe_json,
+                                     created_at, updated_at, last_used_at, use_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', 0)
                 """,
-                (recipe_id, domain, name, payload, now, now),
+                (recipe_id, domain, schema_hash, name, payload, now, now),
             )
         self._conn.commit()
         return recipe_id
 
-    def get_recipe_by_domain(self, domain: str) -> Optional[dict[str, Any]]:
+    def get_recipe_by_domain(
+        self, domain: str, schema_hash: str = ""
+    ) -> Optional[dict[str, Any]]:
         domain = (domain or "").strip().lower()
         if not domain:
             return None
+        schema_hash = (schema_hash or "").strip()
+        if schema_hash:
+            row = self._conn.execute(
+                "SELECT * FROM recipes WHERE domain = ? AND schema_hash = ?",
+                (domain, schema_hash),
+            ).fetchone()
+            if row:
+                return self._recipe_row(dict(row))
+            # 兼容升级前保存的旧配方（没有 schema_hash）
+            row = self._conn.execute(
+                "SELECT * FROM recipes WHERE domain = ? AND schema_hash = '' "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (domain,),
+            ).fetchone()
+            return self._recipe_row(dict(row)) if row else None
         row = self._conn.execute(
-            "SELECT * FROM recipes WHERE domain = ?", (domain,)
+            "SELECT * FROM recipes WHERE domain = ? AND schema_hash = '' "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (domain,),
         ).fetchone()
+        if row is None:
+            row = self._conn.execute(
+                "SELECT * FROM recipes WHERE domain = ? ORDER BY updated_at DESC LIMIT 1",
+                (domain,),
+            ).fetchone()
         return self._recipe_row(dict(row)) if row else None
 
     def list_recipes(self) -> list[dict[str, Any]]:
